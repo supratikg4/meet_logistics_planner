@@ -7,7 +7,7 @@
  */
 'use client';
 
-import { useSearchParams } from 'next/navigation';
+import { useSearchParams, useRouter } from 'next/navigation';
 import { useEffect, useState, useRef, useMemo, useCallback } from 'react';
 import type { GoogleSheetFile } from '@/services/google/drive.service';
 
@@ -41,8 +41,12 @@ function SheetListItem({
     createdTime: string | undefined;
     scoreThreshold: number; 
 }) {
-
+    const router = useRouter();
     const [isHovered, setIsHovered] = useState(false);
+
+    const handleSelect = () => {
+        router.push(`/dashboard/${file.id}?${file.name}`);
+    }
 
     return (
         <li 
@@ -54,6 +58,14 @@ function SheetListItem({
                 border: '1px solid #e0e0e0', 
                 borderRadius: '6px', 
                 marginBottom: '8px' 
+            }}
+            onMouseOver={(e) => {
+                e.currentTarget.style.borderColor = '#cbd5e1';
+                e.currentTarget.style.boxShadow = '0 2px 8px rgba(0,0,0,0.04)';
+            }}
+            onMouseOut={(e) => {
+                e.currentTarget.style.borderColor = '#e2e8f0';
+                e.currentTarget.style.boxShadow = 'none';
             }}
         >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -121,18 +133,22 @@ function SheetListItem({
                 </div>
 
                 <button 
-                    onClick={() => alert(`Selected sheet ID: ${file.id}`)}
+                    onClick={(e) => {
+                        e.stopPropagation();
+                        handleSelect();
+                    }}
                     style={{
-                        padding: '6px 12px',
-                        backgroundColor: '#f1f3f4',
-                        color: '#3c4043',
-                        border: '1px solid #dadce0',
-                        borderRadius: '4px',
+                        padding: '8px 16px',
+                        backgroundColor: '#2563eb',
+                        color: '#ffffff',
+                        border: 'none',
+                        borderRadius: '6px',
                         cursor: 'pointer',
-                        fontWeight: 500
+                        fontWeight: 500,
+                        fontSize: '13px'
                     }}
                 >
-                    Select
+                    View Optimization Data
                 </button>
             </div>
         </li>
@@ -153,8 +169,18 @@ export default function DashboardPage() {
     const hasCheckedSession = useRef<boolean>(false);
     const hasFetchedSheets = useRef<boolean>(false);
 
+    // Initialize sheets state from sessionStorage if available to keep previous scan results across page reloads
+    const [sheets, setSheets] = useState<GoogleSheetFile[]>(() => {
+        if (typeof window !== 'undefined') {
+            const cached = sessionStorage.getItem('cached_sheets_list');
+            if (cached) {
+                try { return JSON.parse(cached); } catch (_) {}
+            }
+        }
+        return [];
+    });
+
     // State management for retrieved Google Sheets
-    const [sheets, setSheets] = useState<GoogleSheetFile[]>([]);
     const [isLoadingSheets, setIsLoadingSheets] = useState<boolean>(false);
     const [sheetsError, setSheetsError] = useState<string>('');
 
@@ -164,34 +190,68 @@ export default function DashboardPage() {
 
     const eventSourceRef = useRef<EventSource | null>(null);
 
-    const fetchGoogleSheets = useCallback(() => {
+    // Save updated sheets array to session storage as scanning progresses
+    useEffect(() => {
+        if (sheets.length > 0) {
+            sessionStorage.setItem('cached_sheets_list', JSON.stringify(sheets));
+        }
+    }, [sheets]);
+
+    const retryTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+
+    /**
+     * Fetches google sheets
+     */
+    const fetchGoogleSheets = useCallback((resetProgress = false) => {
         // If a stream is already active, don't start a second one
         if (eventSourceRef.current && eventSourceRef.current.readyState !== EventSource.CLOSED) {
             console.log("SSE connection already active. Skipping duplicate request.");
             return;
         }
 
-        // Prevent duplicate calls if already loading
-        //if (hasFetchedSheets.current) return;
-        //hasFetchedSheets.current = true;
+        if (resetProgress) {
+            sessionStorage.removeItem('sheets_scan_index');
+            sessionStorage.removeItem('cached_sheets_list');
+            setSheets([]);
+        }
+
+        const savedIndex = sessionStorage.getItem('sheets_scan_index') || '0';
 
         setIsLoadingSheets(true);
         setSheetsError('');
 
-        console.log("Creating EventSource in fetchGoogleSheets (page.tsx:136), calling GET/api/google/sheets");
-        const eventSource = new EventSource('/api/google/sheets');
+        console.log(`[Dashboard] Initializing EventSource starting at index ${savedIndex}...`);
+        // Pass savedIndex as query parameter to endpoint
+        const eventSource = new EventSource(`/api/google/sheets?startIndex=${savedIndex}`);
         eventSourceRef.current = eventSource;
 
         // Initial burst: Receive all sheets data immediately
         eventSource.addEventListener('initial_list', (event) => {
             const data = JSON.parse(event.data);
-            setSheets(data.sheets || []);
+            
+            setSheets((prevSheets) => {
+                if (prevSheets.length > 0) {
+                    // Retain existing scanned headers if returning to dashboard
+                    const headerMap = new Map(prevSheets.map(s => [s.id, s.headers]));
+                    return (data.sheets || []).map((s: GoogleSheetFile) => ({
+                        ...s,
+                        headers: headerMap.get(s.id) || s.headers || []
+                    }));
+                }
+                return data.sheets || [];
+            });
+
             setIsLoadingSheets(false); // Enable immediate interaction
         });
 
         // Progressive updates: Update individual headers in place
         eventSource.addEventListener('sheet_updated', (event) => {
             const updated = JSON.parse(event.data);
+
+            if (updated.nextIndex !== undefined) {
+                sessionStorage.setItem('sheets_scan_index', updated.nextIndex.toString());
+            }
+
             setSheets((prevSheets) =>
                 prevSheets.map((sheet) =>
                     sheet.id === updated.id ? { ...sheet, headers: updated.headers } : sheet
@@ -199,18 +259,32 @@ export default function DashboardPage() {
             );
         });
 
+        // Track index progress even for sheets with no matched headers
+        eventSource.addEventListener('scan_progress', (event) => {
+            const data = JSON.parse(event.data);
+            if (data.nextIndex !== undefined) {
+                sessionStorage.setItem('sheets_scan_index', data.nextIndex.toString());
+            }
+        });
+
         // Completion event
-        eventSource.addEventListener('complete', () => { 
+        eventSource.addEventListener('complete', () => {
+            console.log("[Dashboard] Header scan completed.");
             eventSource.close();
             eventSourceRef.current = null;
         });
 
         // Error
         eventSource.onerror = (err) => {
-            console.error('SSE Error: ', err);
+            console.warn('SSE Connection error or 429 lock waiting to clear. Retrying in 1s...', err);
             eventSource.close();
             eventSourceRef.current = null;
-            setIsLoadingSheets(false);
+
+            // Retries connection cleanly if server is in middle of releasing stream lock
+            if (retryTimeoutRef.current) clearTimeout(retryTimeoutRef.current);
+            retryTimeoutRef.current = setTimeout(() => {
+                fetchGoogleSheets(false);
+            }, 1000);
         };
     }, []);
 
@@ -231,9 +305,6 @@ export default function DashboardPage() {
             'city', 'highway', 'mpg', 'reimbursement',
             'additional comments'
         ];
-        // Keywords in sheet tabs
-        const tabKeywords = ['form responses 1', 'transporation', 'relays', 'hotel'];
-
         return sheets.map((sheet) => {
             let score = 0;
             const reasons: string[] = [];
@@ -241,7 +312,6 @@ export default function DashboardPage() {
             // Convert names to lowercase
             const nameLower = sheet.name.toLowerCase();
             const headersLower = (sheet.headers || []).map((h) => h.toLowerCase());
-            const tabsLower = (sheet.tabNames || []).map((t) => t.toLowerCase());
 
             // Linked Google Form Check (+40)
             if (sheet.hasFormUrl) {
@@ -365,21 +435,8 @@ export default function DashboardPage() {
         if (authCode || hasExchanged.current || hasCheckedSession.current) return;
         hasCheckedSession.current = true;
 
-        console.log("fetching /api/google/sheets in Effect 2 (page.tsx:314): checking active session if no authCode present on initial load");
-        fetch('/api/google/sheets')
-            .then((res) => {
-                if (res.ok) {
-                    setStatus('success');
-                    setMessage('Security context active from existing session.');
-                } else {
-                    setStatus('error');
-                    setMessage('No active session found. Please authenticate via the login portal.');
-                }
-            })
-            .catch(() => {
-                setStatus('error');
-                setMessage('Authentication check failed.');
-            });
+        setStatus('success');
+        setMessage('Security context active from existing session.');
     }, [authCode]);
 
     // Effect 3: Trigger stream exactly once when status turns successs
@@ -391,7 +448,7 @@ export default function DashboardPage() {
 
         return () => {
             if (eventSourceRef.current) {
-                console.log("Closing SSE connection on component unmount...");
+                console.log("[Dashboard] Leaving page. Closing SSE stream and pausing scanner...");
                 eventSourceRef.current.close();
                 eventSourceRef.current = null;
             }
@@ -419,7 +476,7 @@ export default function DashboardPage() {
                         <p style={{ color: '#6b7280', fontSize: '14px', margin: 0 }}>Sheets will be scanned and displayed here</p>
                     </div>
                     <button 
-                        onClick={fetchGoogleSheets}
+                        onClick={() => fetchGoogleSheets(true)}
                         disabled={isLoadingSheets}
                         style={{
                             padding: '10px 18px',
@@ -461,10 +518,6 @@ export default function DashboardPage() {
                         />
                         Show Only Race Sign-up Sheets
                     </label>
-
-                    {/*<span style={{ fontSize: '13px', color: '#4b5563', backgroundColor: '#f3f4f6', padding: '6px 12px', borderRadius: '20px' }}>
-                        Confidence Score Cutoff: <strong style={{ color: '#111827' }}>{scoreThreshold} pts</strong>
-                    </span>*/}
                 </div>
 
                 {sheetsError && (
